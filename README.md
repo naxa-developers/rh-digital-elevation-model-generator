@@ -49,10 +49,21 @@ You can include additional arguments to customize the behavior of the script:
 
 | Argument            | Default      | Description                                                        |
 |---------------------|--------------|--------------------------------------------------------------------|
-| `--model_type`      | `DPT_Large`  | Choose MiDaS model type. Options include `DPT_Large`, `DPT_Hybrid`.|
-| `--window_size`     | `512`        | Define the size of the sliding window (in pixels).                 |
-| `--overlap`         | `0.7`        | Set overlap ratio between patches (0 to 1).                       |
-| `--show_output`     | `False`      | Add this flag to visualize the orthophoto and depth map side-by-side.|
+| `--model_type`      | `DPT_Large`  | MiDaS model: `DPT_Large`, `DPT_Hybrid`, `DPT_BEiT_L_512`, `MiDaS_small`. |
+| `--window_size`     | model native | Tile size in pixels (384 for DPT models).                           |
+| `--overlap`         | `0.5`        | Overlap ratio between tiles (0 to 1).                               |
+| `--sigma`           | tile/8       | Blur sigma (px): coarse level keeps shapes larger than this, tiles add finer detail. |
+| `--edge_tau`        | `0` (off)    | Keep the coarse value in featureless tiles (Canny edge density below this). |
+| `--min_footprint_m` | `0` (off)    | Stop refining once a tile covers fewer metres than this.            |
+| `--show_output`     | `False`      | Visualize the orthophoto and depth map side-by-side.                |
+| `--selftest`        |              | Run the model-free fusion check and exit.                           |
+
+### How it works (coarse-to-fine)
+The whole orthophoto is first predicted once at ~384 px to get the global shape. Each following
+level is 2x finer and is tiled; every tile is scale/shift-aligned to the previous level and only its
+fine detail is added. This repeats down to full resolution. See `docs/COARSE_TO_FINE_PLAN.md`.
+
+The output is relative elevation (correct up to one global scale and offset), not metres.
 
 
 # How to cite?
