@@ -7,6 +7,11 @@ import rasterio
 from pathlib import Path
 from tqdm import tqdm
 import argparse
+import tempfile
+from rasterio.enums import Resampling
+from rasterio.windows import Window
+from rasterio.shutil import copy as rio_copy
+from rasterio.warp import reproject
 import matplotlib.pyplot as plt
 
 
@@ -85,9 +90,57 @@ def predict_depth(model, transform, device, image):
     return prediction.astype(np.float32)
 
 
+# Depth Anything V2 (Hugging Face). Output is relative disparity like MiDaS, so the pipeline is unchanged.
+# Licence: Small is Apache-2.0; Base and Large are CC-BY-NC-4.0 (non-commercial).
+DA2_MODELS = {
+    "DA2_Small": "depth-anything/Depth-Anything-V2-Small-hf",
+    "DA2_Base": "depth-anything/Depth-Anything-V2-Base-hf",
+    "DA2_Large": "depth-anything/Depth-Anything-V2-Large-hf",
+}
+DA2_TILE = 518  # native input size (37 x 14 px patches)
+
+
+def load_model(model_type="DPT_Large"):
+    """
+    Load a MiDaS or Depth Anything V2 model.
+
+    Returns:
+        predict: callable(HxWx3 uint8 RGB) -> HxW float32 relative disparity.
+        tile: native input size in pixels.
+    """
+    if model_type in MIDAS_TRANSFORMS:
+        model, transform, device, tile = load_midas_model(model_type)
+        return (lambda img: predict_depth(model, transform, device, img)), tile
+
+    from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    processor = AutoImageProcessor.from_pretrained(DA2_MODELS[model_type])
+    model = AutoModelForDepthEstimation.from_pretrained(DA2_MODELS[model_type]).to(device).eval()
+    logging.info("Depth Anything V2 model %s loaded successfully.", model_type)
+
+    def predict(img):
+        inputs = processor(images=img, return_tensors="pt").to(device)
+        with torch.no_grad():
+            d = model(**inputs).predicted_depth
+            d = torch.nn.functional.interpolate(d.unsqueeze(1), size=img.shape[:2], mode="bilinear",
+                                                align_corners=False)
+        return d.squeeze().cpu().numpy().astype(np.float32)
+
+    return predict, DA2_TILE
+
+
 def create_weight_map(window_size):
     """Hann weight map for blending overlapping patches (high at the centre)."""
     return np.outer(np.hanning(window_size), np.hanning(window_size)).astype(np.float32)
+
+
+def fit_affine(x, y):
+    """Least-squares y ~= s*x + t in float64 (np.polyfit on float32 is badly conditioned)."""
+    x, y = x.astype(np.float64), y.astype(np.float64)
+    xm, ym = x.mean(), y.mean()
+    var = ((x - xm) ** 2).mean()
+    s = ((x - xm) * (y - ym)).mean() / var if var > 0 else 0.0
+    return s, ym - s * xm
 
 
 def robust_affine(pred, prior, valid):
@@ -98,12 +151,12 @@ def robust_affine(pred, prior, valid):
     p, c = pred[valid], prior[valid]
     if p.size < 100 or np.ptp(p) == 0:
         return None
-    s, t = np.polyfit(p, c, 1)
+    s, t = fit_affine(p, c)
     r = c - (s * p + t)
     mad = np.median(np.abs(r - np.median(r))) * 1.4826
     keep = np.abs(r) <= 2.5 * mad + 1e-12
     if keep.sum() >= 100:
-        s, t = np.polyfit(p[keep], c[keep], 1)
+        s, t = fit_affine(p[keep], c[keep])
     return (s, t) if s > 0 else None
 
 
@@ -153,43 +206,168 @@ def refine_level(predict, image, prior, valid, tile, overlap, sigma, edge_tau=0.
     return out[half:half + h, half:half + w]
 
 
-def coarse_to_fine(predict, image, valid, tile, overlap=0.5, sigma=None, edge_tau=0.0, gsd=None, min_footprint_m=0.0):
-    """
-    Coarse-to-fine relative DEM.
-    Level L: predict the whole image downsampled to ~tile px (global shape).
-    Then each level 2x finer down to full resolution: tiles add detail, the
-    coarser level keeps the global shape (see docs/COARSE_TO_FINE_PLAN.md).
+def masked_blur(x, valid, sigma_px):
+    """Gaussian low-pass that ignores invalid pixels (normalised convolution)."""
+    num = cv2.GaussianBlur(np.where(valid, x, 0).astype(np.float32), (0, 0), sigma_px)
+    den = cv2.GaussianBlur(valid.astype(np.float32), (0, 0), sigma_px)
+    return num / np.maximum(den, 1e-6)
 
-    Args:
-        predict: callable(HxWx3 array) -> HxW disparity.
-        image: HxWx3 array (invalid pixels already filled).
-        valid: HxW bool mask.
-        gsd, min_footprint_m: skip levels whose tile covers less than min_footprint_m on the ground.
-    Returns:
-        HxW float32 relative DEM at full resolution.
+
+def anchor_lowpass(src, rel_path, anchor_path, tmp, sigma_m=30.0, detail_scale=None):
     """
-    h, w = valid.shape
+    Prepare absolute-height anchoring (phase C2):
+        out = lowpass(anchor) + k * (rel - lowpass(rel))
+    Terrain and metres come from the anchor DEM (e.g. Copernicus GLO-30); only detail
+    finer than ~sigma_m comes from the model. Low-passes are computed on a coarse grid
+    (sigma_m / 4 cells) and written to tmp, so the full-res pass just upsamples them.
+
+    k (metres per model unit) is fitted between the two low-passes unless detail_scale
+    is given. If the fit is unusable (k <= 0), detail is dropped and only the anchor is used.
+    Returns (anchor_lowpass_path, rel_lowpass_path, k).
+    """
+    cell = sigma_m / 4
+    gh = max(2, int(np.ceil(src.height * abs(src.res[1]) / cell)))
+    gw = max(2, int(np.ceil(src.width * abs(src.res[0]) / cell)))
+    prof = level_profile(src, gh, gw)
+    with rasterio.open(rel_path) as r:
+        rel = r.read(1, out_shape=(gh, gw), resampling=Resampling.average)
+    anc = np.full((gh, gw), np.nan, np.float32)
+    with rasterio.open(anchor_path) as a:
+        reproject(rasterio.band(a, 1), anc, src_nodata=a.nodata, dst_nodata=np.nan,
+                  dst_transform=prof["transform"], dst_crs=src.crs, resampling=Resampling.bilinear)
+    valid = np.isfinite(anc) & (src.dataset_mask(out_shape=(gh, gw)) > 0)
+    if not valid.any():
+        raise ValueError("anchor DEM does not overlap the input")
+    sig = sigma_m / cell
+    anc_lo, rel_lo = masked_blur(anc, valid, sig), masked_blur(rel, valid, sig)
+
+    r_corr = float(np.corrcoef(rel_lo[valid], anc_lo[valid])[0, 1])
+    k = detail_scale if detail_scale is not None else fit_affine(rel_lo[valid], anc_lo[valid])[0]
+    msg = f"Anchor: k={k:.4g} m/unit, low-pass correlation model vs anchor r={r_corr:.2f}"
+    extent_m = min(gh, gw) * cell
+    if detail_scale is None and extent_m < 10 * sigma_m:
+        msg += (f" -> WARNING: site ({extent_m:.0f} m) is under 10x anchor_sigma_m, too small to fit k reliably;"
+                " pass --detail_scale")
+    if detail_scale is None and (k <= 0 or r_corr < 0.3):
+        msg += " -> WARNING: model terrain disagrees with anchor; detail scale unreliable"
+        if k <= 0:
+            k, msg = 0.0, msg + "; detail dropped (anchor only). Pass --detail_scale to override."
+    logging.warning(msg) if "WARNING" in msg else logging.info(msg)
+    print(msg)
+
+    paths = []
+    for name, arr in (("anchor_lo", anc_lo), ("rel_lo", rel_lo)):
+        path = os.path.join(tmp, name + ".tif")
+        with rasterio.open(path, "w", **prof) as d:
+            d.write(arr.astype(np.float32), 1)
+        paths.append(path)
+    return paths[0], paths[1], k
+
+
+def read_resampled(ds, H, W, y0, x0, y1, x1):
+    """Read the region (y0:y1, x0:x1) of an H x W grid from a coarser raster ds over the same footprint."""
+    sy, sx = ds.height / H, ds.width / W
+    return ds.read(1, window=Window(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy),
+                   out_shape=(y1 - y0, x1 - x0), resampling=Resampling.bilinear)
+
+
+def level_profile(src, h, w):
+    """Tiled float32 GeoTIFF profile for an h x w level grid over the same footprint as src."""
+    transform = src.transform * src.transform.scale(src.width / w, src.height / h)
+    return dict(driver="GTiff", dtype="float32", count=1, height=h, width=w, crs=src.crs,
+                transform=transform, tiled=True, blockxsize=512, blockysize=512,
+                compress="deflate", predictor=3, BIGTIFF="IF_SAFER")
+
+
+def read_rgb(src, y0, x0, h, w, f):
+    """
+    Read a level-grid region (level = full res / f) as (rgb HxWx3, valid HxW).
+    GDAL serves decimated reads from the COG overviews. Invalid pixels are filled
+    with the region's mean colour so nodata borders don't look like cliffs.
+    """
+    win = Window(x0 * f, y0 * f, min(w * f, src.width - x0 * f), min(h * f, src.height - y0 * f))
+    rgb = np.moveaxis(src.read([1, 2, 3], window=win, out_shape=(3, h, w), resampling=Resampling.average), 0, -1)
+    valid = src.dataset_mask(window=win, out_shape=(h, w)) > 0
+    if valid.any() and not valid.all():
+        rgb[~valid] = rgb[valid].mean(axis=0).astype(rgb.dtype)
+    return rgb, valid
+
+
+def blocks(h, w, size):
+    """(y0, x0, y1, x1) blocks covering an h x w grid."""
+    for y0 in range(0, h, size):
+        for x0 in range(0, w, size):
+            yield y0, x0, min(y0 + size, h), min(x0 + size, w)
+
+
+def coarse_to_fine(predict, src, out_path, tile, overlap=0.5, sigma=None, edge_tau=0.0,
+                   gsd=None, min_footprint_m=0.0, block=4096,
+                   anchor_path=None, anchor_sigma_m=30.0, detail_scale=None):
+    """
+    Coarse-to-fine relative DEM, processed block by block so the raster is never
+    held in memory whole (peak RAM ~ a few (block + 2*tile)^2 float32 arrays).
+
+    Level L: the whole image at ~tile px -> global shape.
+    Each level after that is 2x finer, down to full resolution: tiles are aligned to
+    the previous level and add only their fine detail (see docs/COARSE_TO_FINE_PLAN.md).
+    Every level is written to a tiled GeoTIFF that is the next level's prior.
+    The result is written to out_path as a float32 COG with nodata=-9999.
+    With anchor_path, the output is in the anchor's metres (see anchor_lowpass).
+    """
+    H, W = src.height, src.width
     sigma = sigma or tile / 8
-    L = max(0, int(np.ceil(np.log2(max(h, w) / tile))))
+    L = max(0, int(np.ceil(np.log2(max(H, W) / tile))))
+    # Block and halo are multiples of the tile stride, so every block uses the same global
+    # tile grid: a tile on a block boundary is predicted identically by both neighbours.
+    stride = max(1, int(tile * (1 - overlap)))
+    block = max(stride, block // stride * stride)
+    halo = int(np.ceil(tile / stride)) * stride
 
-    def level_size(k):
-        return int(np.ceil(h / 2 ** k)), int(np.ceil(w / 2 ** k))
+    def size(k):
+        return int(np.ceil(H / 2 ** k)), int(np.ceil(W / 2 ** k))
 
-    lh, lw = level_size(L)
-    depth = predict(cv2.resize(image, (lw, lh), interpolation=cv2.INTER_AREA))
-    logging.info("Level %d (%dx%d): global prediction.", L, lw, lh)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out_path))) as tmp:
+        lh, lw = size(L)
+        rgb, _ = read_rgb(src, 0, 0, lh, lw, 2 ** L)
+        prev = os.path.join(tmp, f"level_{L}.tif")
+        with rasterio.open(prev, "w", **level_profile(src, lh, lw)) as dst:
+            dst.write(predict(rgb), 1)
+        logging.info("Level %d (%dx%d): global prediction.", L, lw, lh)
 
-    for k in tqdm(range(L - 1, -1, -1), desc="Levels"):
-        if gsd and tile * gsd * 2 ** k < min_footprint_m:
-            logging.info("Level %d skipped: tile footprint below %.1f m.", k, min_footprint_m)
-            break
-        lh, lw = level_size(k)
-        img_k = cv2.resize(image, (lw, lh), interpolation=cv2.INTER_AREA)
-        valid_k = cv2.resize(valid.astype(np.uint8), (lw, lh), interpolation=cv2.INTER_NEAREST).astype(bool)
-        prior = cv2.resize(depth, (lw, lh), interpolation=cv2.INTER_LINEAR)
-        depth = refine_level(predict, img_k, prior, valid_k, tile, overlap, sigma, edge_tau)
+        for k in tqdm(range(L - 1, -1, -1), desc="Levels"):
+            if gsd and tile * gsd * 2 ** k < min_footprint_m:
+                logging.info("Level %d skipped: tile footprint below %.1f m.", k, min_footprint_m)
+                break
+            lh, lw = size(k)
+            cur = os.path.join(tmp, f"level_{k}.tif")
+            with rasterio.open(prev) as prior_ds, rasterio.open(cur, "w", **level_profile(src, lh, lw)) as dst:
+                for y0, x0, y1, x1 in blocks(lh, lw, block):
+                    ry0, rx0, ry1, rx1 = max(y0 - halo, 0), max(x0 - halo, 0), min(y1 + halo, lh), min(x1 + halo, lw)
+                    rh, rw = ry1 - ry0, rx1 - rx0
+                    rgb, valid = read_rgb(src, ry0, rx0, rh, rw, 2 ** k)
+                    prior = prior_ds.read(1, window=Window(rx0 / 2, ry0 / 2, rw / 2, rh / 2),
+                                          out_shape=(rh, rw), resampling=Resampling.bilinear)
+                    if valid.any():
+                        prior = refine_level(predict, rgb, prior, valid, tile, overlap, sigma, edge_tau)
+                    dst.write(prior[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0],
+                              1, window=Window(x0, y0, x1 - x0, y1 - y0))
+            prev = cur
 
-    return cv2.resize(depth, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        if anchor_path:
+            anc_lo_path, rel_lo_path, k = anchor_lowpass(src, prev, anchor_path, tmp, anchor_sigma_m, detail_scale)
+
+        # final pass: last level -> full-res grid, (anchor), apply nodata, then COG
+        final = os.path.join(tmp, "final.tif")
+        with rasterio.open(prev) as last, rasterio.open(final, "w", nodata=-9999, **level_profile(src, H, W)) as dst:
+            for y0, x0, y1, x1 in blocks(H, W, block):
+                d = read_resampled(last, H, W, y0, x0, y1, x1)
+                if anchor_path:
+                    with rasterio.open(anc_lo_path) as a, rasterio.open(rel_lo_path) as r:
+                        d = read_resampled(a, H, W, y0, x0, y1, x1) + k * (d - read_resampled(r, H, W, y0, x0, y1, x1))
+                win = Window(x0, y0, x1 - x0, y1 - y0)
+                d[(src.dataset_mask(window=win) == 0) | ~np.isfinite(d)] = -9999
+                dst.write(d, 1, window=win)
+        rio_copy(final, out_path, driver="COG", compress="deflate", predictor=3, BIGTIFF="IF_SAFER")
 
 
 def seam_ratio(err, stride, offset=0):
@@ -202,27 +380,21 @@ def seam_ratio(err, stride, offset=0):
     return g[on].mean() / max(g[~on].mean(), 1e-12)
 
 
-def show_orthophoto_and_depth_map(orthophoto, depth_map):
-    """
-    Display the orthophoto and depth map side by side using matplotlib.
-
-    Args:
-        orthophoto (numpy.ndarray): The input orthophoto image.
-        depth_map (numpy.ndarray): The depth map to display.
-    """
+def show_orthophoto_and_depth_map(input_file, output_file, max_px=2048):
+    """Show orthophoto and DEM side by side, read at <= max_px (never loads full res)."""
+    with rasterio.open(input_file) as a, rasterio.open(output_file) as d:
+        f = max(1, int(np.ceil(max(a.width, a.height) / max_px)))
+        shape = (int(np.ceil(a.height / f)), int(np.ceil(a.width / f)))
+        rgb = np.moveaxis(a.read([1, 2, 3], out_shape=(3,) + shape), 0, -1)
+        dem = d.read(1, out_shape=shape, masked=True)
     fig, axes = plt.subplots(1, 2, figsize=(15, 8))
-
-    # Orthophoto
-    axes[0].imshow(orthophoto / 255.0)  # Normalize for display
+    axes[0].imshow(rgb)
     axes[0].set_title("Orthophoto")
-    axes[0].axis("off")
-
-    # Depth map
-    im = axes[1].imshow(depth_map, cmap="viridis")
-    axes[1].set_title("Depth Map")
-    axes[1].axis("off")
+    im = axes[1].imshow(dem, cmap="viridis")
+    axes[1].set_title("Relative DEM")
+    for ax in axes:
+        ax.axis("off")
     plt.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04)
-
     plt.tight_layout()
     plt.show()
 
@@ -235,7 +407,6 @@ def selftest():
     version for the global pass. The fused result must match GT after one global
     affine fit, with no visible tile seams.
     """
-    rng = np.random.default_rng(0)
     n, tile = 1536, 128
     yy, xx = np.mgrid[0:n, 0:n].astype(np.float32) / n
     gt = 5 * np.exp(-((xx - 0.4) ** 2 + (yy - 0.6) ** 2) / 0.1)            # global hill
@@ -248,22 +419,53 @@ def selftest():
         calls["n"] += 1
         if calls["n"] == 1:                                                # global pass
             return cv2.GaussianBlur(g, (0, 0), 1.0)
+        rng = np.random.default_rng(abs(hash(g.tobytes())) % 2 ** 32)  # deterministic per tile, like a real model
         th, tw = g.shape
         ty, tx = np.mgrid[0:th, 0:tw] / tile
         tilt = rng.normal(0, 0.5) * tx + rng.normal(0, 0.5) * ty
-        return rng.uniform(0.2, 5) * g + rng.normal(0, 3) + tilt + rng.normal(0, 0.01, g.shape)
+        return rng.uniform(0.2, 5) * g + rng.normal(3000, 300) + tilt + rng.normal(0, 0.01, g.shape)
 
-    image = np.repeat(gt[..., None], 3, axis=2)
-    valid = np.ones_like(gt, bool)
-    out = coarse_to_fine(fake_predict, image, valid, tile, overlap=0.5)
+    block = 512  # small blocks so block seams are exercised too
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path, out_path = os.path.join(tmp, "gt.tif"), os.path.join(tmp, "out.tif")
+        with rasterio.open(src_path, "w", driver="GTiff", dtype="float32", count=3, height=n, width=n,
+                           crs="EPSG:32644", transform=rasterio.transform.from_origin(0, n, 1, 1)) as dst:
+            dst.write(np.repeat(gt[None], 3, axis=0))
+        with rasterio.open(src_path) as src:
+            coarse_to_fine(fake_predict, src, out_path, tile, overlap=0.5, block=block)
+        with rasterio.open(out_path) as o:
+            out = o.read(1)
 
-    s, t = np.polyfit(out.ravel(), gt.ravel(), 1)
+        # C2: anchor = coarse 30 m "GLO-30" of the true surface in metres (100 m per GT unit + 1500 m)
+        truth_m = 100 * gt + 1500
+        anchor_path, anc_out = os.path.join(tmp, "anchor.tif"), os.path.join(tmp, "anchored.tif")
+        a30 = cv2.resize(cv2.GaussianBlur(truth_m, (0, 0), 15), (n // 30, n // 30), interpolation=cv2.INTER_AREA)
+        with rasterio.open(anchor_path, "w", driver="GTiff", dtype="float32", count=1, height=a30.shape[0],
+                           width=a30.shape[1], crs="EPSG:32644",
+                           transform=rasterio.transform.from_origin(0, n, n / a30.shape[1], n / a30.shape[0])) as dst:
+            dst.write(a30, 1)
+        calls["n"] = 0
+        with rasterio.open(src_path) as src:
+            coarse_to_fine(fake_predict, src, anc_out, tile, overlap=0.5, block=block, anchor_path=anchor_path)
+        with rasterio.open(anc_out) as o:
+            anchored = o.read(1)
+
+    s, t = fit_affine(out.ravel(), gt.ravel())
     err = s * out + t - gt
     rmse = float(np.sqrt((err ** 2).mean()))
     seams = seam_ratio(err, tile // 2, offset=tile // 2)
-    print(f"selftest: rmse={rmse:.4f} (gt range {np.ptp(gt):.2f}), seam_ratio={seams:.3f}, model calls={calls['n']}")
+    block_seams = seam_ratio(err, block)
+    print(f"selftest: rmse={rmse:.4f} (gt range {np.ptp(gt):.2f}), seam_ratio={seams:.3f}, "
+          f"block_seam_ratio={block_seams:.3f}, model calls={calls['n']}")
     assert rmse < 0.2 * 0.3, rmse  # 20% of bump height
     assert seams < 1.2, seams
+    assert block_seams < 1.2, block_seams
+
+    # anchored: compared in absolute metres, no fit allowed
+    a_rmse = float(np.sqrt(((anchored - truth_m) ** 2).mean()))
+    anchor_only = float(np.sqrt(((cv2.resize(a30, (n, n), interpolation=cv2.INTER_LINEAR) - truth_m) ** 2).mean()))
+    print(f"selftest anchored: rmse={a_rmse:.2f} m (anchor alone {anchor_only:.2f} m, bump height 30 m)")
+    assert a_rmse < 0.5 * anchor_only, (a_rmse, anchor_only)
     print("selftest passed")
 
 
@@ -274,42 +476,22 @@ def main(args):
     log_file = f"{Path(__file__).stem}.log"
     setup_logger(log_file)
 
-    model, transform, device, native_tile = load_midas_model(args.model_type)
+    predict, native_tile = load_model(args.model_type)
     tile = args.window_size or native_tile
 
-    def predict(img):
-        return predict_depth(model, transform, device, img)
-
     try:
+        os.makedirs(os.path.dirname(args.output_file) or ".", exist_ok=True)
         with rasterio.open(args.input_file) as src:
             log_tiff_info(src)
-
-            profile = src.profile
-            profile.pop("photometric", None)
-            profile.update(driver="GTiff", dtype=rasterio.float32, count=1, compress="lzw", nodata=-9999)
-
-            os.makedirs(os.path.dirname(args.output_file) or ".", exist_ok=True)
-            input_image = np.transpose(src.read([1, 2, 3]), (1, 2, 0))  # Read and format RGB channels
-            valid = src.dataset_mask() > 0
-            if valid.any() and not valid.all():  # fill nodata with mean colour so borders don't look like cliffs
-                input_image[~valid] = input_image[valid].mean(axis=0).astype(input_image.dtype)
             gsd = abs(src.res[0]) if src.crs and src.crs.is_projected else None
+            coarse_to_fine(predict, src, args.output_file, tile, args.overlap, args.sigma,
+                           args.edge_tau, gsd, args.min_footprint_m, args.block,
+                           args.anchor, args.anchor_sigma_m, args.detail_scale)
+        logging.info("Depth map saved successfully to %s.", args.output_file)
+        print(f"Depth map processing complete. File exported to: {args.output_file}")
 
-            logging.info("Input file %s read successfully.", args.input_file)
-
-            depth_map = coarse_to_fine(
-                predict, input_image, valid, tile, args.overlap, args.sigma,
-                args.edge_tau, gsd, args.min_footprint_m,
-            )
-            depth_map[~valid] = -9999
-
-            if args.show_output:
-                show_orthophoto_and_depth_map(input_image, np.where(valid, depth_map, np.nan))
-
-            with rasterio.open(args.output_file, "w", **profile) as dst:
-                dst.write(depth_map, 1)
-            logging.info("Depth map saved successfully to %s.", args.output_file)
-            print(f"Depth map processing complete. File exported to: {args.output_file}")
+        if args.show_output:
+            show_orthophoto_and_depth_map(args.input_file, args.output_file)
 
     except Exception as e:
         logging.error("Error processing GeoTIFF: %s", e)
@@ -325,8 +507,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate a coarse-to-fine relative DEM from a GeoTIFF using MiDaS.")
     parser.add_argument("--input_file", type=str, required=True, help="Path to the input GeoTIFF file.")
     parser.add_argument("--output_file", type=str, required=True, help="Path to the output depth map file.")
-    parser.add_argument("--model_type", type=str, default="DPT_Large", choices=list(MIDAS_TRANSFORMS),
-                        help="MiDaS model type (default: DPT_Large).")
+    parser.add_argument("--model_type", type=str, default="DPT_Large", choices=list(MIDAS_TRANSFORMS) + list(DA2_MODELS),
+                        help="MiDaS or Depth Anything V2 model (default: DPT_Large). "
+                             "DA2_Base/DA2_Large are CC-BY-NC-4.0 (non-commercial).")
     parser.add_argument("--window_size", type=int, default=None,
                         help="Tile size in pixels (default: the model's native input size, 384 for DPT).")
     parser.add_argument("--overlap", type=float, default=0.5, help="Overlap between adjacent tiles (0 to 1).")
@@ -336,6 +519,14 @@ if __name__ == "__main__":
                         help="Keep the coarse value in tiles with Canny edge density below this (0 = off).")
     parser.add_argument("--min_footprint_m", type=float, default=0.0,
                         help="Stop refining once a tile covers less than this many metres (0 = refine to full res).")
+    parser.add_argument("--block", type=int, default=4096,
+                        help="Processing block size in pixels per level (memory vs. overhead).")
+    parser.add_argument("--anchor", type=str, default=None,
+                        help="Reference DEM (e.g. Copernicus GLO-30) giving terrain and metres; the model only adds finer detail.")
+    parser.add_argument("--anchor_sigma_m", type=float, default=30.0,
+                        help="Scale (m) above which heights come from --anchor (default 30, GLO-30 resolution).")
+    parser.add_argument("--detail_scale", type=float, default=None,
+                        help="Metres per model unit for the detail; default: fitted against the anchor.")
     parser.add_argument("--show_output", action="store_true", help="Display the orthophoto and depth map side by side.")
     parser.add_argument("--selftest", action="store_true", help="Run the model-free fusion self-check and exit.")
     args = parser.parse_args()
