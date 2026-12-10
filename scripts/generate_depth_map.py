@@ -207,13 +207,26 @@ def refine_level(predict, image, prior, valid, tile, overlap, sigma, edge_tau=0.
 
 
 def masked_blur(x, valid, sigma_px):
-    """Gaussian low-pass that ignores invalid pixels (normalised convolution)."""
-    num = cv2.GaussianBlur(np.where(valid, x, 0).astype(np.float32), (0, 0), sigma_px)
-    den = cv2.GaussianBlur(valid.astype(np.float32), (0, 0), sigma_px)
-    return num / np.maximum(den, 1e-6)
+    """
+    Gaussian low-pass that ignores invalid pixels (normalised convolution).
+    Large sigmas are done on a downsampled grid (sigma ~8 px there) and upsampled:
+    same result at those scales, without kilopixel-wide kernels.
+    """
+    num = np.where(valid, x, 0).astype(np.float32)
+    den = valid.astype(np.float32)
+    f = int(sigma_px // 8)
+    if f >= 2:
+        h, w = x.shape
+        small = (max(1, w // f), max(1, h // f))
+        num, den = (cv2.resize(a, small, interpolation=cv2.INTER_AREA) for a in (num, den))
+        sigma_px = sigma_px / f
+    num = cv2.GaussianBlur(num, (0, 0), sigma_px)
+    den = cv2.GaussianBlur(den, (0, 0), sigma_px)
+    out = num / np.maximum(den, 1e-6)
+    return cv2.resize(out, (x.shape[1], x.shape[0]), interpolation=cv2.INTER_LINEAR) if f >= 2 else out
 
 
-def anchor_lowpass(src, rel_path, anchor_path, tmp, sigma_m=30.0, detail_scale=None):
+def anchor_lowpass(src, rel_path, anchor_path, tmp, sigma_m=30.0, detail_scale=None, detail_p99_m=None):
     """
     Prepare absolute-height anchoring (phase C2):
         out = lowpass(anchor) + k * (rel - lowpass(rel))
@@ -221,8 +234,11 @@ def anchor_lowpass(src, rel_path, anchor_path, tmp, sigma_m=30.0, detail_scale=N
     finer than ~sigma_m comes from the model. Low-passes are computed on a coarse grid
     (sigma_m / 4 cells) and written to tmp, so the full-res pass just upsamples them.
 
-    k (metres per model unit) is fitted between the two low-passes unless detail_scale
-    is given. If the fit is unusable (k <= 0), detail is dropped and only the anchor is used.
+    k (metres per model unit), in order of precedence:
+      - detail_scale: given directly (e.g. calibrated from a known building height);
+      - detail_p99_m: height prior, k chosen so the top 1% of detail is detail_p99_m metres tall;
+      - otherwise fitted between the two low-passes. If that fit is unusable (k <= 0),
+        detail is dropped and only the anchor is used.
     Returns (anchor_lowpass_path, rel_lowpass_path, k).
     """
     cell = sigma_m / 4
@@ -242,6 +258,16 @@ def anchor_lowpass(src, rel_path, anchor_path, tmp, sigma_m=30.0, detail_scale=N
     anc_lo, rel_lo = masked_blur(anc, valid, sig), masked_blur(rel, valid, sig)
 
     r_corr = float(np.corrcoef(rel_lo[valid], anc_lo[valid])[0, 1])
+    if detail_scale is None and detail_p99_m:
+        # detail sample at <= 4096 px (buildings still resolved), relative to the upsampled low-pass
+        f = max(1, int(np.ceil(max(src.width, src.height) / 4096)))
+        sh = (int(np.ceil(src.height / f)), int(np.ceil(src.width / f)))
+        with rasterio.open(rel_path) as r:
+            rel_s = r.read(1, out_shape=sh, resampling=Resampling.average)
+        det = rel_s - cv2.resize(rel_lo, sh[::-1], interpolation=cv2.INTER_LINEAR)
+        p99 = float(np.percentile(det[src.dataset_mask(out_shape=sh) > 0], 99))
+        detail_scale = detail_p99_m / p99
+        logging.info("Detail prior: p99 detail %.4g units -> %.1f m", p99, detail_p99_m)
     k = detail_scale if detail_scale is not None else fit_affine(rel_lo[valid], anc_lo[valid])[0]
     msg = f"Anchor: k={k:.4g} m/unit, low-pass correlation model vs anchor r={r_corr:.2f}"
     extent_m = min(gh, gw) * cell
@@ -300,9 +326,40 @@ def blocks(h, w, size):
             yield y0, x0, min(y0 + size, h), min(x0 + size, w)
 
 
+def predict_levels(predict, src, tmp, tile, overlap, sigma, edge_tau, gsd, min_footprint_m, block, halo, L, size):
+    """Run the coarse-to-fine levels; returns the path of the finest level GeoTIFF (in tmp)."""
+    lh, lw = size(L)
+    rgb, _ = read_rgb(src, 0, 0, lh, lw, 2 ** L)
+    prev = os.path.join(tmp, f"level_{L}.tif")
+    with rasterio.open(prev, "w", **level_profile(src, lh, lw)) as dst:
+        dst.write(predict(rgb), 1)
+    logging.info("Level %d (%dx%d): global prediction.", L, lw, lh)
+
+    for k in tqdm(range(L - 1, -1, -1), desc="Levels"):
+        if gsd and tile * gsd * 2 ** k < min_footprint_m:
+            logging.info("Level %d skipped: tile footprint below %.1f m.", k, min_footprint_m)
+            break
+        lh, lw = size(k)
+        cur = os.path.join(tmp, f"level_{k}.tif")
+        with rasterio.open(prev) as prior_ds, rasterio.open(cur, "w", **level_profile(src, lh, lw)) as dst:
+            for y0, x0, y1, x1 in blocks(lh, lw, block):
+                ry0, rx0, ry1, rx1 = max(y0 - halo, 0), max(x0 - halo, 0), min(y1 + halo, lh), min(x1 + halo, lw)
+                rh, rw = ry1 - ry0, rx1 - rx0
+                rgb, valid = read_rgb(src, ry0, rx0, rh, rw, 2 ** k)
+                prior = prior_ds.read(1, window=Window(rx0 / 2, ry0 / 2, rw / 2, rh / 2),
+                                      out_shape=(rh, rw), resampling=Resampling.bilinear)
+                if valid.any():
+                    prior = refine_level(predict, rgb, prior, valid, tile, overlap, sigma, edge_tau)
+                dst.write(prior[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0],
+                          1, window=Window(x0, y0, x1 - x0, y1 - y0))
+        prev = cur
+    return prev
+
+
 def coarse_to_fine(predict, src, out_path, tile, overlap=0.5, sigma=None, edge_tau=0.0,
                    gsd=None, min_footprint_m=0.0, block=4096,
-                   anchor_path=None, anchor_sigma_m=30.0, detail_scale=None):
+                   anchor_path=None, anchor_sigma_m=30.0, detail_scale=None, detail_p99_m=None,
+                   relative_input=None, keep_relative=None):
     """
     Coarse-to-fine relative DEM, processed block by block so the raster is never
     held in memory whole (peak RAM ~ a few (block + 2*tile)^2 float32 arrays).
@@ -313,6 +370,8 @@ def coarse_to_fine(predict, src, out_path, tile, overlap=0.5, sigma=None, edge_t
     Every level is written to a tiled GeoTIFF that is the next level's prior.
     The result is written to out_path as a float32 COG with nodata=-9999.
     With anchor_path, the output is in the anchor's metres (see anchor_lowpass).
+    keep_relative saves the relative DEM; relative_input reuses one (no prediction), so
+    re-anchoring with a new detail scale takes minutes instead of a full run.
     """
     H, W = src.height, src.width
     sigma = sigma or tile / 8
@@ -327,34 +386,17 @@ def coarse_to_fine(predict, src, out_path, tile, overlap=0.5, sigma=None, edge_t
         return int(np.ceil(H / 2 ** k)), int(np.ceil(W / 2 ** k))
 
     with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out_path))) as tmp:
-        lh, lw = size(L)
-        rgb, _ = read_rgb(src, 0, 0, lh, lw, 2 ** L)
-        prev = os.path.join(tmp, f"level_{L}.tif")
-        with rasterio.open(prev, "w", **level_profile(src, lh, lw)) as dst:
-            dst.write(predict(rgb), 1)
-        logging.info("Level %d (%dx%d): global prediction.", L, lw, lh)
-
-        for k in tqdm(range(L - 1, -1, -1), desc="Levels"):
-            if gsd and tile * gsd * 2 ** k < min_footprint_m:
-                logging.info("Level %d skipped: tile footprint below %.1f m.", k, min_footprint_m)
-                break
-            lh, lw = size(k)
-            cur = os.path.join(tmp, f"level_{k}.tif")
-            with rasterio.open(prev) as prior_ds, rasterio.open(cur, "w", **level_profile(src, lh, lw)) as dst:
-                for y0, x0, y1, x1 in blocks(lh, lw, block):
-                    ry0, rx0, ry1, rx1 = max(y0 - halo, 0), max(x0 - halo, 0), min(y1 + halo, lh), min(x1 + halo, lw)
-                    rh, rw = ry1 - ry0, rx1 - rx0
-                    rgb, valid = read_rgb(src, ry0, rx0, rh, rw, 2 ** k)
-                    prior = prior_ds.read(1, window=Window(rx0 / 2, ry0 / 2, rw / 2, rh / 2),
-                                          out_shape=(rh, rw), resampling=Resampling.bilinear)
-                    if valid.any():
-                        prior = refine_level(predict, rgb, prior, valid, tile, overlap, sigma, edge_tau)
-                    dst.write(prior[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0],
-                              1, window=Window(x0, y0, x1 - x0, y1 - y0))
-            prev = cur
+        if relative_input:
+            prev = relative_input
+        else:
+            prev = predict_levels(predict, src, tmp, tile, overlap, sigma, edge_tau, gsd, min_footprint_m,
+                                  block, halo, L, size)
+        if keep_relative:
+            rio_copy(prev, keep_relative, driver="COG", compress="deflate", predictor=3, BIGTIFF="IF_SAFER")
 
         if anchor_path:
-            anc_lo_path, rel_lo_path, k = anchor_lowpass(src, prev, anchor_path, tmp, anchor_sigma_m, detail_scale)
+            anc_lo_path, rel_lo_path, k = anchor_lowpass(src, prev, anchor_path, tmp, anchor_sigma_m,
+                                                         detail_scale, detail_p99_m)
 
         # final pass: last level -> full-res grid, (anchor), apply nodata, then COG
         final = os.path.join(tmp, "final.tif")
@@ -476,7 +518,10 @@ def main(args):
     log_file = f"{Path(__file__).stem}.log"
     setup_logger(log_file)
 
-    predict, native_tile = load_model(args.model_type)
+    if args.relative_input:  # re-anchor a saved relative DEM: no model needed
+        predict, native_tile = None, 384
+    else:
+        predict, native_tile = load_model(args.model_type)
     tile = args.window_size or native_tile
 
     try:
@@ -486,7 +531,8 @@ def main(args):
             gsd = abs(src.res[0]) if src.crs and src.crs.is_projected else None
             coarse_to_fine(predict, src, args.output_file, tile, args.overlap, args.sigma,
                            args.edge_tau, gsd, args.min_footprint_m, args.block,
-                           args.anchor, args.anchor_sigma_m, args.detail_scale)
+                           args.anchor, args.anchor_sigma_m, args.detail_scale, args.detail_p99_m,
+                           args.relative_input, args.keep_relative)
         logging.info("Depth map saved successfully to %s.", args.output_file)
         print(f"Depth map processing complete. File exported to: {args.output_file}")
 
@@ -527,6 +573,13 @@ if __name__ == "__main__":
                         help="Scale (m) above which heights come from --anchor (default 30, GLO-30 resolution).")
     parser.add_argument("--detail_scale", type=float, default=None,
                         help="Metres per model unit for the detail; default: fitted against the anchor.")
+    parser.add_argument("--detail_p99_m", type=float, default=None,
+                        help="Height prior when no known height exists: scale detail so the top 1%% is this tall "
+                             "(e.g. 8 for 1-3 storey houses). Used only if --detail_scale is not given.")
+    parser.add_argument("--keep_relative", type=str, default=None,
+                        help="Also save the relative (model-only) DEM here, for re-anchoring later.")
+    parser.add_argument("--relative_input", type=str, default=None,
+                        help="Skip prediction and anchor this saved relative DEM (from --keep_relative).")
     parser.add_argument("--show_output", action="store_true", help="Display the orthophoto and depth map side by side.")
     parser.add_argument("--selftest", action="store_true", help="Run the model-free fusion self-check and exit.")
     args = parser.parse_args()
