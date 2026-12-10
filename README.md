@@ -49,10 +49,45 @@ You can include additional arguments to customize the behavior of the script:
 
 | Argument            | Default      | Description                                                        |
 |---------------------|--------------|--------------------------------------------------------------------|
-| `--model_type`      | `DPT_Large`  | Choose MiDaS model type. Options include `DPT_Large`, `DPT_Hybrid`.|
-| `--window_size`     | `512`        | Define the size of the sliding window (in pixels).                 |
-| `--overlap`         | `0.7`        | Set overlap ratio between patches (0 to 1).                       |
-| `--show_output`     | `False`      | Add this flag to visualize the orthophoto and depth map side-by-side.|
+| `--model_type`      | `DPT_Large`  | MiDaS: `DPT_Large`, `DPT_Hybrid`, `DPT_BEiT_L_512`, `MiDaS_small`; Depth Anything V2: `DA2_Small`, `DA2_Base`, `DA2_Large` (Base/Large are CC-BY-NC-4.0). DA2 scored far better in validation. |
+| `--window_size`     | model native | Tile size in pixels (384 for DPT models).                           |
+| `--overlap`         | `0.5`        | Overlap ratio between tiles (0 to 1).                               |
+| `--sigma`           | tile/8       | Blur sigma (px): coarse level keeps shapes larger than this, tiles add finer detail. |
+| `--edge_tau`        | `0` (off)    | Keep the coarse value in featureless tiles (Canny edge density below this). |
+| `--min_footprint_m` | `0` (off)    | Stop refining once a tile covers fewer metres than this.            |
+| `--block`           | `4096`       | Pixels per processing block; memory use does not grow with raster size. |
+| `--anchor`          | none         | Reference DEM (e.g. Copernicus GLO-30): output is in its metres, terrain comes from it. |
+| `--anchor_sigma_m`  | `30`         | Heights above this scale come from `--anchor`, finer detail from the model. |
+| `--detail_scale`    | fitted       | Metres per model unit for the detail (fitted against the anchor; dropped if it disagrees). |
+| `--show_output`     | `False`      | Visualize the orthophoto and depth map side-by-side.                |
+| `--selftest`        |              | Run the model-free fusion check and exit.                           |
+
+### How it works (coarse-to-fine)
+The whole orthophoto is first predicted once at ~384 px to get the global shape. Each following
+level is 2x finer and is tiled; every tile is scale/shift-aligned to the previous level and only its
+fine detail is added. This repeats down to full resolution. See `docs/COARSE_TO_FINE_PLAN.md`.
+
+Each level is processed in blocks read from the GeoTIFF overviews, so multi-GB orthophotos never
+load into memory whole. Output is a float32 COG with `nodata=-9999`.
+
+Without `--anchor` the output is relative elevation (correct up to one global scale and offset), not metres.
+With `--anchor` it is `lowpass(anchor) + k * (relative - lowpass(relative))`: absolute heights and terrain from
+the reference DEM, sub-30 m detail from the model.
+
+Copernicus GLO-30 crops can be read straight from the public AWS bucket, e.g. for tile N28 E082:
+```bash
+gdal_translate -projwin 82.28 28.70 82.32 28.66 \
+  /vsicurl/https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N28_00_E082_00_DEM/Copernicus_DSM_COG_10_N28_00_E082_00_DEM.tif \
+  data/anchor/glo30.tif
+```
+GLO-30 is a surface model (includes buildings and trees, heavily smoothed) referenced to EGM2008.
+
+### Validation
+```bash
+python scripts/validate_dem.py --ref reference_dsm.tif data/dem/dem.tif
+```
+Reports RMSE/NMAD (after a global affine fit, and absolute), correlations split into global (>100 m) and
+local (<100 m), and slope error.
 
 
 # How to cite?
